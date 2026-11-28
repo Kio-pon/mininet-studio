@@ -6,6 +6,9 @@
       </div>
       <div class="modal-form-grid">
         <template v-if="isRemote">
+          <div v-if="!isEditMode" class="controller-form__presets">
+            <button type="button" class="modal-button" @click="applyOnosPreset">{{ $t("onos.preset") }}</button>
+          </div>
           <label class="modal-field" for="ip">
             {{ $t("controller.ip") }}
             <input
@@ -185,6 +188,10 @@ export default {
     },
   },
   methods: {
+    applyOnosPreset() {
+      this.ip = "127.0.0.1";
+      this.port = 6653;
+    },
     resetForm() {
       this.ip = "127.0.0.1";
       this.port = "";
@@ -279,6 +286,10 @@ export default {
 
 .controller-form__color-check {
   line-height: 1;
+}
+
+.controller-form__presets {
+  grid-column: 1 / -1;
 }
 
 .controller-form__ryu-apps {

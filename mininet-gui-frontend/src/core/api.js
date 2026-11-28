@@ -1,6 +1,7 @@
 import axios from "axios";
 
-const baseUrl = import.meta.env.VITE_BACKEND_URL;
+// Empty means same origin: the backend serves this UI.
+const baseUrl = import.meta.env.VITE_BACKEND_URL || "";
 
 export const deployHost = async (host) => {
   try {
@@ -749,5 +750,38 @@ export const deleteFlowById = async (switchId, flowId) => {
   } catch (error) {
     alert(error.response ? error.response.data["detail"] : "Network Error");
     throw error;
+  }
+};
+
+const errorDetail = (error) => error.response?.data?.detail || "Network Error";
+
+export const getNotes = async () => (await axios.get(baseUrl + "/api/mininet/notes")).data;
+
+export const saveNote = async (note) => {
+  try {
+    return (await axios.post(baseUrl + "/api/mininet/notes", note)).data;
+  } catch (error) {
+    alert(errorDetail(error));
+    throw error;
+  }
+};
+
+export const updateNodeCommands = async (nodeId, commands) => {
+  try {
+    return (await axios.put(baseUrl + `/api/mininet/nodes/${nodeId}/commands`, commands)).data;
+  } catch (error) {
+    alert(errorDetail(error));
+    throw error;
+  }
+};
+
+export const getHistory = async () => (await axios.get(baseUrl + "/api/mininet/history")).data;
+
+// Returns the new history counts, or throws with the backend's reason (e.g. network running).
+export const requestHistoryStep = async (direction) => {
+  try {
+    return (await axios.post(baseUrl + `/api/mininet/${direction}`)).data;
+  } catch (error) {
+    throw new Error(errorDetail(error));
   }
 };

@@ -87,7 +87,7 @@ export default {
       socket: null,
       status: "idle",
       statusMessage: "",
-      backendWsUrl: import.meta.env.VITE_BACKEND_WS_URL,
+      backendWsUrl: (import.meta.env.VITE_BACKEND_WS_URL || `ws${location.protocol === "https:" ? "s" : ""}://${location.host}`),
       txChart: null,
       rxChart: null,
       maxSamples: 120,

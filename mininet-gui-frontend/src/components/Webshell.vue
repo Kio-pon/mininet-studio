@@ -175,7 +175,7 @@ export default {
       logFitAddon: null,
       logSocket: null,
       activeTab: null,
-      backendWsUrl: import.meta.env.VITE_BACKEND_WS_URL,
+      backendWsUrl: (import.meta.env.VITE_BACKEND_WS_URL || `ws${location.protocol === "https:" ? "s" : ""}://${location.host}`),
       resizeObserver: null,
       isMinimized: false,
       minimizedHeight: 56,
@@ -585,7 +585,7 @@ export default {
         return;
       }
       const entries = dataset.get();
-      this.graphNodeList = entries.map(node => ({
+      this.graphNodeList = entries.filter(node => node.type !== "note").map(node => ({
         id: node.id,
         label: node.label || node.name || node.id,
         type: node.type,

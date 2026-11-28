@@ -13,6 +13,7 @@ import os
 import pty
 import json
 import select
+from urllib.parse import urlparse
 import asyncio
 import subprocess
 import logging
@@ -22,26 +23,27 @@ from mininet_gui_backend.sniffer import SnifferManager
 import pyshark.ek_field_mapping as ek_field_mapping
 from pyshark.tshark.output_parser.tshark_ek import TsharkEkJsonParser
 from typing import Tuple, Union, Optional, Set
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
 import pkgutil
 
 from mininet.moduledeps import pathCheck
 
 from mininet.net import Mininet
-from mininet.log import setLogLevel, info, debug as _debug
+from mininet.log import setLogLevel, info, output, lg, debug as _debug
 from mininet.topo import Topo, MinimalTopo
 from mininet.clean import cleanup as mn_cleanup
 from mininet.node import RemoteController, Controller as ReferenceController, NOX, UserSwitch, OVSSwitch, OVSKernelSwitch, OVSBridge, Node
 from mininet_gui_backend.nodes import Ryu
 from mininet.link import TCLink
-from fastapi import FastAPI, HTTPException, File, UploadFile, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, HTTPException, File, UploadFile, WebSocket, WebSocketDisconnect, Request
 from pydantic import BaseModel, Field
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import PlainTextResponse, Response
+from fastapi.staticfiles import StaticFiles
 
 from mininet_gui_backend.export import build_addressing_plan, export_net_to_script, export_net_to_json
 from mininet_gui_backend.cli import CLISession
-from mininet_gui_backend.schema import Switch, Host, Controller, Nat, Router
+from mininet_gui_backend.schema import Switch, Host, Controller, Nat, Router, Note
 from mininet_gui_backend.flow_rules import FlowRuleCreate, FlowRuleDelete, build_flow, build_flow_match
 from mininet_gui_backend.utils import (
     get_interface_stats_path,
@@ -50,8 +52,19 @@ from mininet_gui_backend.utils import (
     read_interface_counter,
 )
 
-LOG_FILE = os.path.join(os.path.dirname(__file__), "mininet.log")
 RYU_APP_DIRS = []
+DATA_DIR = os.environ.get("MININET_STUDIO_DATA", os.path.expanduser("~/.local/share/mininet-studio"))
+LOG_FILE = os.path.join(DATA_DIR, "mininet.log")
+AUTOSAVE_FILE = os.path.join(DATA_DIR, "autosave.json")
+FRONTEND_DIST = os.environ.get(
+    "MININET_STUDIO_FRONTEND",
+    os.path.join(os.path.dirname(__file__), "..", "..", "mininet-gui-frontend", "dist"),
+)
+UNDO_LIMIT = 200
+# Requests that change runtime state only. Everything else under /api/mininet is a topology edit.
+NOT_UNDOABLE = ("/api/mininet/start", "/api/mininet/stop", "/api/mininet/reset", "/api/mininet/pingall",
+                "/api/mininet/iperf", "/api/mininet/flows", "/api/mininet/sniffer", "/api/mininet/undo",
+                "/api/mininet/redo")
 
 FLOW_FIELDS = [
     "cookie", "duration", "table", "n_packets", "n_bytes", 
@@ -136,9 +149,20 @@ async def lifespan(app: FastAPI):
     app.sniffer_manager = SnifferManager(list_mininet_interfaces, start_sniffer_process)
     app.pingall_running = False
     app.iperf_running = False
+    app.notes = dict()
+    app.undo = []
+    app.redo = []
     setLogLevel("debug")
-    app.net = Mininet(autoSetMacs=True, topo=Topo())
+    with mininet_quiet(logging.CRITICAL):
+        app.net = Mininet(autoSetMacs=True, topo=Topo(), controller=None)
     app.net.is_started = False
+    if os.path.exists(AUTOSAVE_FILE):
+        try:
+            with open(AUTOSAVE_FILE, encoding="utf-8") as fh, mininet_quiet(logging.CRITICAL):
+                _import_data(json.load(fh))
+        except Exception as exc:
+            debug("autosave restore failed, starting empty", exc)
+    clear_log_file()  # one session per log, starting after the internal restore
     yield
     # stop
     mn_cleanup()
@@ -168,13 +192,86 @@ app = FastAPI(
 )
 
 
+class LocalOriginsOnly:
+    """Refuse requests and websockets that a browser sends from another site.
+
+    The API includes a root shell per node. Browsers attach Origin to websockets and
+    cross-site POSTs, so this stops a web page you visit from driving it. Tools like
+    curl send no Origin and still work.
+    """
+
+    LOCAL = {"localhost", "127.0.0.1", "::1"}
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] in ("http", "websocket"):
+            origin = dict(scope["headers"]).get(b"origin", b"").decode()
+            if origin and urlparse(origin).hostname not in self.LOCAL:
+                if scope["type"] == "websocket":
+                    await send({"type": "websocket.close", "code": 1008})
+                else:
+                    await send({"type": "http.response.start", "status": 403,
+                                "headers": [(b"content-type", b"text/plain")]})
+                    await send({"type": "http.response.body", "body": b"cross-origin request refused"})
+                return
+        await self.app(scope, receive, send)
+
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
+    allow_origin_regex=r"https?://(localhost|127\.0\.0\.1)(:\d+)?",
     allow_methods=["*"],
     allow_headers=["*"],
 )
+app.add_middleware(LocalOriginsOnly)
+
+
+def snapshot() -> dict:
+    """The whole topology in import format. Used by undo, redo and autosave."""
+    dump = lambda coll: [item.model_dump() for item in coll.values()]
+    return {
+        "controllers": dump(app.controllers),
+        "switches": dump(app.switches),
+        "hosts": dump(app.hosts),
+        "routers": dump(app.routers),
+        "nats": dump(app.nats),
+        "notes": dump(app.notes),
+        "links": [{"src": src, "dst": dst, "options": app.link_attrs.get(key) or None}
+                  for key in app.links for src, dst in [_link_ends(key)]],
+    }
+
+
+def _link_ends(key):
+    link = app.links.get(key)
+    intf1, intf2 = getattr(link, "intf1", None), getattr(link, "intf2", None)
+    if intf1 and intf2:
+        return intf1.node.name, intf2.node.name
+    return tuple(key)
+
+
+def _autosave():
+    os.makedirs(DATA_DIR, exist_ok=True)
+    tmp = AUTOSAVE_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(snapshot(), fh)
+    os.replace(tmp, AUTOSAVE_FILE)
+
+
+@app.middleware("http")
+async def track_topology_edits(request: Request, call_next):
+    path = request.url.path
+    editing = (request.method in ("POST", "PUT", "PATCH", "DELETE")
+               and path.startswith("/api/mininet/") and not path.startswith(NOT_UNDOABLE))
+    before = snapshot() if editing else None
+    response = await call_next(request)
+    if editing and response.status_code < 400:
+        app.undo = (app.undo + [before])[-UNDO_LIMIT:]
+        app.redo = []
+        _autosave()
+    return response
+
 
 @app.get("/api/version")
 def get_version():
@@ -256,21 +353,32 @@ def list_ryu_apps():
 
     return sorted(apps)
 
-def setup_log_file():
-    os.makedirs(os.path.dirname(LOG_FILE), exist_ok=True)
-    handler = logging.FileHandler(LOG_FILE)
-    handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
-    root_logger = logging.getLogger()
-    root_logger.setLevel(logging.DEBUG)
-    if not any(isinstance(h, logging.FileHandler) and getattr(h, "baseFilename", None) == handler.baseFilename for h in root_logger.handlers):
-        root_logger.addHandler(handler)
+@contextmanager
+def mininet_quiet(level_shown=logging.WARNING):
+    """Hide Mininet's lines below level_shown during internal steps the mn CLI never prints."""
+    level = lg.level
+    lg.setLevel(level_shown)
     try:
-        from mininet.log import lg
-        lg.setLevel(logging.DEBUG)
-        if not any(isinstance(h, logging.FileHandler) and getattr(h, "baseFilename", None) == handler.baseFilename for h in lg.handlers):
-            lg.addHandler(handler)
-    except Exception:
-        pass
+        yield
+    finally:
+        lg.setLevel(level)
+
+
+def setup_log_file():
+    """The Logs tab is Mininet's console, written exactly as the mn CLI prints it.
+
+    Mininet sends fragments ("h1 -> ", "h2 ") and adds its own newlines, so the handler adds
+    none and no timestamps. Only Mininet's logger writes here; uvicorn goes to docker logs.
+    Set MININET_STUDIO_DEBUG=1 to also see every command Mininet runs.
+    """
+    os.makedirs(os.path.dirname(LOG_FILE), exist_ok=True)
+    if any(getattr(h, "baseFilename", None) == os.path.abspath(LOG_FILE) for h in lg.handlers):
+        return
+    handler = logging.FileHandler(LOG_FILE)
+    handler.terminator = ""
+    handler.setFormatter(logging.Formatter("%(message)s"))
+    handler.setLevel(logging.DEBUG if os.environ.get("MININET_STUDIO_DEBUG") else logging.INFO)
+    lg.addHandler(handler)  # added after Mininet's console handler, so setLogLevel() leaves it alone
 
 def clear_log_file():
     os.makedirs(os.path.dirname(LOG_FILE), exist_ok=True)
@@ -415,16 +523,18 @@ def _find_free_controller_port() -> int:
 def add_switch_to_net(switch: Switch, start=True):
     switch_type = (switch.switch_type or "").lower()
     switch.switch_type = switch_type or switch.switch_type
+    # protocols= makes every (re)start apply the OpenFlow version, not just live edits
+    ovs = {"protocols": switch.of_version} if switch.of_version and switch_type != "user" else {}
     if switch_type == "user":
         switch_node = app.net.addSwitch(switch.name, ports=switch.ports, cls=UserSwitch)
     elif switch_type == "ovs":
-        switch_node = app.net.addSwitch(switch.name, ports=switch.ports, cls=OVSSwitch)
+        switch_node = app.net.addSwitch(switch.name, ports=switch.ports, cls=OVSSwitch, **ovs)
     elif switch_type == "ovskernel":
-        switch_node = app.net.addSwitch(switch.name, ports=switch.ports, cls=OVSKernelSwitch)
+        switch_node = app.net.addSwitch(switch.name, ports=switch.ports, cls=OVSKernelSwitch, **ovs)
     elif switch_type == "ovsbridge":
-        switch_node = app.net.addSwitch(switch.name, ports=switch.ports, cls=OVSBridge)
+        switch_node = app.net.addSwitch(switch.name, ports=switch.ports, cls=OVSBridge, **ovs)
     else:
-        switch_node = app.net.addSwitch(switch.name, ports=switch.ports)
+        switch_node = app.net.addSwitch(switch.name, ports=switch.ports, **ovs)
 
     if start and switch.controller:
         switch_node.start([app.net.nameToNode.get(switch.controller)])
@@ -594,10 +704,21 @@ def start_network():
     """Build network and start nodes"""
     if app.net.is_started:
         raise HTTPException(status_code=400, detail="network already started")
-    app.net.build()
+    with mininet_quiet():  # build() prints empty "*** Adding hosts:" headers: nodes were added live, not from a Topo
+        app.net.build()
+    names = lambda nodes: " ".join(n.name for n in nodes)
+    info("*** Creating network\n")
+    info(f"*** Adding hosts:\n{names(app.net.hosts)}\n")
+    info(f"*** Adding switches:\n{names(app.net.switches)}\n")
+    info("*** Adding links:\n" + " ".join(f"({a}, {b})" for a, b in map(_link_ends, app.links)) + "\n")
+    info(f"*** Configuring hosts\n{names(app.net.hosts)}\n")
+    info("*** Starting controller\n")
     for controller in app.controllers:
+        info(controller + " ")
         app.net.nameToNode[controller].start()
+    info("\n*** Starting %s switches\n" % len(app.switches))
     for switch_id in app.switches:
+        info(switch_id + " ")
         switch = app.net.nameToNode[switch_id]
         controller_id = getattr(app.switches[switch_id], "controller", None)
         controller_node = None
@@ -609,8 +730,20 @@ def start_network():
         else:
             switch.controller = None
             switch.start([])
+    info("\n")
     app.net.is_started = True
+    _run_node_cmds("start_cmds")
     return {"status": "ok"}
+
+
+def _run_node_cmds(field: str):
+    """Run each node's start_cmds/stop_cmds, one shell line at a time, inside that node."""
+    for coll in (app.hosts, app.routers, app.nats, app.switches):
+        for node_id, spec in coll.items():
+            node = app.net.nameToNode.get(node_id)
+            for line in (getattr(spec, field, "") or "").splitlines():
+                if node and line.strip():
+                    debug(f"{node_id} {field}:", line, node.cmd(line))
 
 @app.post("/api/mininet/stop")
 async def stop_network():
@@ -619,14 +752,19 @@ async def stop_network():
     _terminate_all_terminals()
     app.iperf_running = False
 
+    if app.net.is_started:
+        _run_node_cmds("stop_cmds")
     await _stop_mininet_with_timeout()
 
-    # Cleanup (mn -c)
-    mn_cleanup()
+    with mininet_quiet(logging.CRITICAL):
+        _rebuild_stopped_net()
+    return {"status": "ok"}
 
-    # Create the Mininet network
-    setLogLevel("debug")
-    app.net = Mininet(autoSetMacs=True, topo=Topo())
+
+def _rebuild_stopped_net():
+    """After a stop: mn -c, then a fresh Mininet holding the same (unstarted) topology."""
+    mn_cleanup()
+    app.net = Mininet(autoSetMacs=True, topo=Topo(), controller=None)
     app.net.is_started = False
     app.links = dict()
     # Recreate topology without start
@@ -659,7 +797,7 @@ async def stop_network():
                 elif node.type == "sw" and node.controller:
                     node.start([node.controller])
         app.links[key] = new_link
-    return {"status": "ok"}
+
 
 @app.post("/api/mininet/reset")
 async def reset_network():
@@ -691,11 +829,11 @@ async def full_reset_network():
     app.link_attrs = dict()
     app.terminals = dict()
     app.sniffers = dict()
+    app.notes = dict()
     app.pingall_running = False
     app.iperf_running = False
 
-    setLogLevel("debug")
-    app.net = Mininet(autoSetMacs=True, topo=Topo())
+    app.net = Mininet(autoSetMacs=True, topo=Topo(), controller=None)
     app.net.is_started = False
     return {"status": "ok"}
 
@@ -708,8 +846,11 @@ def run_pingall():
         raise HTTPException(status_code=409, detail="pingall already running")
     app.pingall_running = True
     try:
-        pingall_results = app.net.pingFull()
-        debug(pingall_results)
+        # pingFull gives the per-pair RTTs the results table needs, but logs 42 RTT lines.
+        # Run it quietly and log the mn CLI's pingall summary instead.
+        with mininet_quiet():
+            pingall_results = app.net.pingFull()
+        _log_pingall_summary(pingall_results)
         return "\n".join(
             [
                 f"{p[0]}->{p[1]}: {p[2][0]}/{p[2][1]}, rtt min/avg/max/mdev {p[2][2]:.3f}/{p[2][3]:.3f}/{p[2][4]:.3f}/{p[2][5]:.3f} ms"
@@ -718,6 +859,21 @@ def run_pingall():
         )
     finally:
         app.pingall_running = False
+
+def _log_pingall_summary(results):
+    output("*** Ping: testing ping reachability\n")
+    rows = {}
+    for src, dst, (sent, received, *_rtt) in results:
+        rows.setdefault(src.name, []).append(dst.name if received else "X")
+    for src, dests in rows.items():
+        output(f"{src} -> {' '.join(dests)} \n")
+    sent = sum(r[2][0] for r in results)
+    received = sum(r[2][1] for r in results)
+    if sent:
+        output("*** Results: %i%% dropped (%d/%d received)\n" % (100.0 * (sent - received) / sent, received, sent))
+    else:
+        output("*** Warning: No packets sent\n")
+
 
 @app.post("/api/mininet/hosts")
 def create_host(host: Host):
@@ -889,10 +1045,6 @@ def create_link(payload: Union[Tuple[str, str], LinkCreate]):
 
     if src not in app.net.nameToNode or dst not in app.net.nameToNode:
         raise HTTPException(status_code=400, detail=f'node not in net')
-    if app.net.nameToNode[src].type == "host" and app.net.nameToNode[src].intfList() and len([i for i in app.net.nameToNode[src].intfList() if i.name and i.name not in ("lo", "lo0")]) >= 1:
-        raise HTTPException(status_code=400, detail="host already has a link")
-    if app.net.nameToNode[dst].type == "host" and app.net.nameToNode[dst].intfList() and len([i for i in app.net.nameToNode[dst].intfList() if i.name and i.name not in ("lo", "lo0")]) >= 1:
-        raise HTTPException(status_code=400, detail="host already has a link")
     key = frozenset((src, dst))
     if key in app.links:
         raise HTTPException(status_code=400, detail=f'link already exists')
@@ -998,6 +1150,9 @@ def node_position(data: dict):
     debug("data:",data)
     node_id = data["node_id"]
     x, y = data["position"]
+    if node_id in app.notes:
+        app.notes[node_id].x, app.notes[node_id].y = x, y
+        return {"message": f"Note {node_id} moved"}
     if node_id not in app.net.nameToNode:
         raise HTTPException(status_code=404, detail=f"Node {node_id} not found")
     node = app.net.nameToNode[node_id]
@@ -1025,10 +1180,15 @@ def node_position(data: dict):
 
 @app.delete("/api/mininet/delete_node/{node_id}")
 def delete_node(node_id: str):
+    if app.notes.pop(node_id, None):
+        return {"message": f"Note {node_id} deleted"}
     if node_id not in app.net.nameToNode:
         raise HTTPException(status_code=404, detail=f"Node {node_id} not found")
     node = app.net.nameToNode[node_id]
-    app.net.delNode(node)
+    app.net.delNode(node)  # also deletes the node's links inside Mininet
+    for key in [k for k in app.links if node_id in k]:
+        del app.links[key]
+        app.link_attrs.pop(key, None)
     if node.type == "sw":
         del app.switches[node_id]
     elif node.type == "host":
@@ -1046,6 +1206,61 @@ def delete_node(node_id: str):
     elif node.type == "router":
         del app.routers[node_id]
     return {"message": f"Node {node_id} deleted successfully"}
+
+class NodeCommands(BaseModel):
+    start_cmds: str = ""
+    stop_cmds: str = ""
+
+
+@app.get("/api/mininet/notes")
+def list_notes():
+    return app.notes
+
+
+@app.post("/api/mininet/notes")
+def upsert_note(note: Note):
+    app.notes[note.id] = note
+    return note
+
+
+@app.put("/api/mininet/nodes/{node_id}/commands")
+def update_node_commands(node_id: str, payload: NodeCommands):
+    for coll in (app.hosts, app.routers, app.nats, app.switches):
+        if node_id in coll:
+            coll[node_id].start_cmds = payload.start_cmds
+            coll[node_id].stop_cmds = payload.stop_cmds
+            return coll[node_id].model_dump()
+    raise HTTPException(status_code=404, detail=f"Node {node_id} not found")
+
+
+@app.get("/api/mininet/history")
+def history():
+    return {"undo": len(app.undo), "redo": len(app.redo)}
+
+
+@app.post("/api/mininet/undo")
+async def undo():
+    return await _history_step(app.undo, app.redo, "undo")
+
+
+@app.post("/api/mininet/redo")
+async def redo():
+    return await _history_step(app.redo, app.undo, "redo")
+
+
+async def _history_step(source: list, target: list, what: str):
+    # ponytail: a step rebuilds the whole topology, so it only runs while the network is stopped
+    if app.net.is_started:
+        raise HTTPException(status_code=409, detail=f"Stop the network to {what}.")
+    if not source:
+        raise HTTPException(status_code=400, detail=f"Nothing to {what}.")
+    state = source.pop()
+    target.append(snapshot())
+    await full_reset_network()
+    _import_data(state)
+    _autosave()
+    return history()
+
 
 @app.delete("/api/mininet/delete_link/{src_id}/{dst_id}")
 def delete_link(src_id: str, dst_id: str):
@@ -1293,122 +1508,171 @@ def run_iperf(request: IperfRequest):
 
 @app.get("/api/mininet/export_script", response_class=PlainTextResponse)
 def export_network():
-    debug(app.net)
-    return export_net_to_script(app.switches, app.hosts, app.controllers, app.nats, app.routers, app.links).encode("utf-8")
+    return export_net_to_script(app.switches, app.hosts, app.controllers, app.nats, app.routers, app.links, app.link_attrs).encode("utf-8")
 
 @app.get("/api/mininet/export_json", response_class=PlainTextResponse)
-def export_network():
-    debug(app.net)
-    return export_net_to_json(app.switches, app.hosts, app.controllers, app.nats, app.routers, app.links).encode("utf-8")
+def export_network_json():
+    return json.dumps(snapshot(), indent=2).encode("utf-8")
 
 @app.post("/api/mininet/import_json")
 async def import_json(file: UploadFile = File(...)):
     contents = await file.read()
-    
     try:
         data = json.loads(contents.decode("utf-8"))
-        print("Received Topology JSON:", data)
-
-        if "nodes" in data and "edges" in data:
-            nodes = data.get("nodes") or []
-            edges = data.get("edges") or []
-            controllers = []
-            switches = []
-            hosts = []
-            routers = []
-            nats = []
-
-            for node in nodes:
-                node_type = (node.get("type") or "").lower()
-                if node_type in ("controller", "ctl", "c"):
-                    controllers.append(node)
-                elif node_type in ("sw", "switch"):
-                    switches.append(node)
-                elif node_type in ("host", "h"):
-                    hosts.append(node)
-                elif node_type == "router":
-                    routers.append(node)
-                elif node_type == "nat":
-                    nats.append(node)
-
-            controller_ids = {c.get("id") for c in controllers if c.get("id")}
-            switch_ids = {s.get("id") for s in switches if s.get("id")}
-            switch_index = {s.get("id"): s for s in switches if s.get("id")}
-
-            for edge in edges:
-                src = edge.get("from")
-                dst = edge.get("to")
-                if not src or not dst:
-                    continue
-                if src in switch_ids and dst in controller_ids:
-                    if not switch_index[src].get("controller"):
-                        switch_index[src]["controller"] = dst
-                elif dst in switch_ids and src in controller_ids:
-                    if not switch_index[dst].get("controller"):
-                        switch_index[dst]["controller"] = src
-
-            links = []
-            for edge in edges:
-                src = edge.get("from")
-                dst = edge.get("to")
-                if not src or not dst:
-                    continue
-                if src in controller_ids or dst in controller_ids:
-                    continue
-                options = edge.get("options")
-                if options is None:
-                    links.append([src, dst])
-                else:
-                    links.append({"src": src, "dst": dst, "options": options})
-
-            data = {
-                "controllers": controllers,
-                "switches": switches,
-                "hosts": hosts,
-                "routers": routers,
-                "nats": nats,
-                "links": links,
-            }
-
-        for controller_data in data.get("controllers", []):
-            controller = Controller(**controller_data)
-            create_controller(controller)
-
-        for switch_data in data.get("switches", []):
-            switch = Switch(**switch_data)
-            controller = switch.controller
-            switch.controller = None
-            create_switch(switch)
-            if controller:
-                associate_switch({
-                    "switch": switch.id,
-                    "controller": controller
-                })
-
-        for host_data in data.get("hosts", []):
-            host = Host(**host_data)
-            create_host(host)
-
-        for router_data in data.get("routers", []):
-            router = Router(**router_data)
-            create_router(router)
-
-        for nat_data in data.get("nats", []):
-            nat = Nat(**nat_data)
-            create_nat(nat)
-
-        for link in data.get("links", []):
-            debug("LINKS: ", data["links"])
-            debug("LINK: ", link)
-            if isinstance(link, dict):
-                create_link(LinkCreate(**link))
-            else:
-                create_link(tuple(link))
-
-        return {"message": "Topology successfully imported"}
-
     except json.JSONDecodeError:
-        return {"error": "Invalid JSON file"}, 400
+        raise HTTPException(status_code=400, detail="Invalid JSON file")
+    _import_data(data)
+    return {"message": "Topology successfully imported"}
+
+
+def _from_miniedit(data: dict) -> dict:
+    """MiniEdit .mn file -> import format. Keeps MiniEdit's node positions."""
+    app_opts = data.get("application") or {}
+    of_flags = app_opts.get("openFlowVersions") or {}
+    of_version = next((f"OpenFlow1{key[-1]}" for key, on in sorted(of_flags.items()) if str(on) == "1"), None)
+    ip_base = (app_opts.get("ipBase") or "10.0.0.0/8").split("/")
+    prefix = ip_base[1] if len(ip_base) > 1 else "8"
+    out = {"controllers": [], "switches": [], "hosts": [], "routers": [], "nats": [], "links": []}
+    pos = lambda item: {"x": float(item.get("x", 0)), "y": float(item.get("y", 0))}
+    for item in data.get("controllers", []):
+        o = item.get("opts", {})
+        remote = o.get("controllerType") == "remote"
+        out["controllers"].append({
+            "id": o["hostname"], "type": "controller", "name": o["hostname"], "label": o["hostname"], **pos(item),
+            "controller_type": "remote" if remote else "default", "remote": remote,
+            "ip": o.get("remoteIP") if remote else None, "port": o.get("remotePort"),
+        })
+    for item in data.get("switches", []):
+        o = item.get("opts", {})
+        base = {"id": o["hostname"], "name": o["hostname"], "label": o["hostname"], **pos(item)}
+        kind = o.get("switchType", "default")
+        if kind == "legacyRouter":
+            n = int(o.get("nodeNum", 1))
+            out["routers"].append({**base, "type": "router", "ip": f"10.0.0.{100 + n}/{prefix}", "mac": f"{100 + n:012X}"})
+            continue
+        out["switches"].append({
+            **base, "type": "sw", "ports": 4, "controller": (o.get("controllers") or [None])[0],
+            "switch_type": {"user": "user", "legacySwitch": "ovsbridge"}.get(kind, "ovskernel"),
+            "of_version": of_version if kind not in ("user", "legacySwitch") else None,
+        })
+    for item in data.get("hosts", []):
+        o = item.get("opts", {})
+        n = int(o.get("nodeNum", 1))
+        ip = o.get("ip") or f"{ip_base[0].rsplit('.', 1)[0]}.{n}"
+        out["hosts"].append({
+            "id": o["hostname"], "type": "host", "name": o["hostname"], "label": o["hostname"], **pos(item),
+            "ip": ip if "/" in ip else f"{ip}/{prefix}", "mac": f"{n:012X}",
+            "start_cmds": o.get("startCommand", ""), "stop_cmds": o.get("stopCommand", ""),
+        })
+    for link in data.get("links", []):
+        opts = {k: v for k, v in (link.get("opts") or {}).items()
+                if k in ("bw", "delay", "jitter", "loss", "max_queue_size") and v not in (None, "")}
+        out["links"].append({"src": link["src"], "dst": link["dest"], "options": opts or None})
+    return out
+
+
+def _import_data(data: dict):
+    """Add everything in an import dict: our JSON, the frontend's nodes/edges JSON, or MiniEdit .mn."""
+    if "application" in data or any(isinstance(link, dict) and "dest" in link for link in data.get("links", [])):
+        data = _from_miniedit(data)
+    if "nodes" in data and "edges" in data:
+        nodes = data.get("nodes") or []
+        edges = data.get("edges") or []
+        controllers = []
+        switches = []
+        hosts = []
+        routers = []
+        nats = []
+
+        for node in nodes:
+            node_type = (node.get("type") or "").lower()
+            if node_type in ("controller", "ctl", "c"):
+                controllers.append(node)
+            elif node_type in ("sw", "switch"):
+                switches.append(node)
+            elif node_type in ("host", "h"):
+                hosts.append(node)
+            elif node_type == "router":
+                routers.append(node)
+            elif node_type == "nat":
+                nats.append(node)
+
+        controller_ids = {c.get("id") for c in controllers if c.get("id")}
+        switch_ids = {s.get("id") for s in switches if s.get("id")}
+        switch_index = {s.get("id"): s for s in switches if s.get("id")}
+
+        for edge in edges:
+            src = edge.get("from")
+            dst = edge.get("to")
+            if not src or not dst:
+                continue
+            if src in switch_ids and dst in controller_ids:
+                if not switch_index[src].get("controller"):
+                    switch_index[src]["controller"] = dst
+            elif dst in switch_ids and src in controller_ids:
+                if not switch_index[dst].get("controller"):
+                    switch_index[dst]["controller"] = src
+
+        links = []
+        for edge in edges:
+            src = edge.get("from")
+            dst = edge.get("to")
+            if not src or not dst:
+                continue
+            if src in controller_ids or dst in controller_ids:
+                continue
+            options = edge.get("options")
+            if options is None:
+                links.append([src, dst])
+            else:
+                links.append({"src": src, "dst": dst, "options": options})
+
+        data = {
+            "controllers": controllers,
+            "switches": switches,
+            "hosts": hosts,
+            "routers": routers,
+            "nats": nats,
+            "links": links,
+        }
+
+    for controller_data in data.get("controllers", []):
+        controller = Controller(**controller_data)
+        create_controller(controller)
+
+    for switch_data in data.get("switches", []):
+        switch = Switch(**switch_data)
+        controller = switch.controller
+        switch.controller = None
+        create_switch(switch)
+        if controller:
+            associate_switch({
+                "switch": switch.id,
+                "controller": controller
+            })
+
+    for host_data in data.get("hosts", []):
+        host = Host(**host_data)
+        create_host(host)
+
+    for router_data in data.get("routers", []):
+        router = Router(**router_data)
+        create_router(router)
+
+    for nat_data in data.get("nats", []):
+        nat = Nat(**nat_data)
+        create_nat(nat)
+
+    for link in data.get("links", []):
+        if isinstance(link, dict):
+            create_link(LinkCreate(**link))
+        else:
+            create_link(tuple(link))
+
+    for note_data in data.get("notes", []):
+        note = Note(**{k: note_data.get(k) for k in ("id", "text", "x", "y")})
+        app.notes[note.id] = note
+
 
 async def read_pty(master_fd, websocket: WebSocket):
     """Reads PTY output and sends it to WebSocket"""
@@ -1694,3 +1958,8 @@ async def sniffer_export():
         media_type="application/vnd.tcpdump.pcap",
         headers={"Content-Disposition": "attachment; filename=sniffer.pcap"},
     )
+
+
+# The built UI, served from the same origin as the API. Mounted last so API routes win.
+if os.path.isdir(FRONTEND_DIST):
+    app.mount("/", StaticFiles(directory=FRONTEND_DIST, html=True), name="frontend")

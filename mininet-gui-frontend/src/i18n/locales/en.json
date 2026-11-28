@@ -1,6 +1,6 @@
 {
   "app": {
-    "title": "Mininet GUI"
+    "title": "Mininet Studio"
   },
   "menu": {
     "file": "File",
@@ -116,8 +116,8 @@
     "devicesTab": "Devices",
     "welcomeLine1": "Drag hosts, switches, or controllers from the sidebar onto the canvas to add devices.",
     "welcomeLine2": "Use right/middle click to pan and the mouse wheel to zoom.",
-    "welcomeLine3": "Right-click a node to open its web shell or view stats.",
-    "welcomeLine4": "The Run menu starts, stops, or restarts Mininet without erasing the topology.",
+    "welcomeLine3": "Right-click a node to open its web shell, view stats, or set startup commands.",
+    "welcomeLine4": "The Run menu starts, stops, or restarts Mininet. The topology autosaves, and Ctrl+Z / Ctrl+Y undo and redo edits while the network is stopped.",
     "shortcuts1": "H – toggle host visibility.",
     "shortcuts2": "C – toggle controllers.",
     "shortcuts3": "E – enter edge mode (click two nodes to connect).",
@@ -222,7 +222,8 @@
     "hotkeys": "Hotkeys",
     "shortcutSelectAll": "Select all nodes",
     "shortcutToggleHosts": "Toggle hosts visibility",
-    "shortcutToggleControllers": "Toggle controllers visibility"
+    "shortcutToggleControllers": "Toggle controllers visibility",
+    "networkBusy": "Working…"
   },
   "nodes": {
     "host": "Host",
@@ -412,5 +413,35 @@
   "modal": {
     "defaultHeader": "default header",
     "defaultBody": "default body"
+  },
+  "history": {
+    "undo": "Undo",
+    "redo": "Redo",
+    "stopFirst": "Stop the network to undo or redo",
+    "selectAll": "Select all",
+    "deleteSelected": "Delete selected"
+  },
+  "notes": {
+    "add": "Add note",
+    "palette": "Note",
+    "prompt": "Note text"
+  },
+  "commands": {
+    "menu": "Startup commands…",
+    "title": "Commands for {node}",
+    "hint": "One shell command per line. Start commands run inside the node right after the network starts. Stop commands run just before it stops. Both are saved with the topology and written into exported scripts.",
+    "start": "Run on start",
+    "stop": "Run on stop",
+    "save": "Save"
+  },
+  "scriptImport": {
+    "menu": "Import Python script…",
+    "title": "Import a Mininet Python script",
+    "why": "Python topologies are imported from a terminal, not the browser, because importing runs the script's own code. Run:",
+    "what": "It records every addHost, addSwitch, addController and addLink call, including mn --custom Topo files, and loads the result here. No network is started."
+  },
+  "onos": {
+    "openGui": "Open ONOS GUI",
+    "preset": "ONOS preset (127.0.0.1:6653)"
   }
 }

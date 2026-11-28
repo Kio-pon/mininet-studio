@@ -1,0 +1,11 @@
+node_modules/
+dist/
+__pycache__/
+*.pyc
+*.log
+nohup.out
+.env
+.env.*
+.venv/
+venv/
+*.sqlite3

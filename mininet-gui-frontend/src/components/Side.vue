@@ -41,6 +41,16 @@
         {{ $t("side.actions") }}
       </h2>
       <button
+        id="button-toggle-network"
+        class="button-control-network button-run-network flex items-center gap-2 rounded-md border px-2 py-1.5 text-[12px] font-semibold transition-colors"
+        :class="networkStarted ? 'is-running' : 'is-stopped'"
+        :disabled="!networkConnected || networkBusy"
+        @click="$emit('toggleNetwork')"
+      >
+        <span class="material-symbols-outlined">{{ networkStarted ? "stop_circle" : "play_circle" }}</span>
+        <span class="label">{{ networkBusy ? $t("side.networkBusy") : networkStarted ? $t("menu.stopNetwork") : $t("menu.startNetwork") }}</span>
+      </button>
+      <button
         class="button-control-network flex items-center gap-2 rounded-md border px-2 py-1.5 text-[12px] font-medium transition-colors"
         id="button-create-topology"
         :disabled="!networkConnected"
@@ -56,7 +66,7 @@
         id="button-pingall"
         class="button-control-network flex items-center gap-2 rounded-md border px-2 py-1.5 text-[12px] font-medium transition-colors"
         :class="pingallRunning ? 'opacity-60 cursor-not-allowed' : ''"
-        :disabled="!networkConnected || pingallRunning"
+        :disabled="!networkConnected || !networkStarted || pingallRunning"
         :data-tooltip="$t('side.runPingall')"
         @mouseenter="handleTooltipMouseEnter($event, $t('side.runPingall'))"
         @mousemove="handleTooltipMouseMove"
@@ -70,7 +80,7 @@
         id="button-iperf"
         class="button-control-network flex items-center gap-2 rounded-md border px-2 py-1.5 text-[12px] font-medium transition-colors"
         :class="iperfRunning ? 'opacity-60 cursor-not-allowed' : ''"
-        :disabled="!networkConnected || iperfRunning"
+        :disabled="!networkConnected || !networkStarted || iperfRunning"
         :data-tooltip="$t('side.runIperf')"
         @mouseenter="handleTooltipMouseEnter($event, $t('side.runIperf'))"
         @mousemove="handleTooltipMouseMove"
@@ -191,6 +201,23 @@
             >
               <img alt="router" class="h-10 w-10" :src="icons.router" draggable="false" />
               <figcaption class="text-[11px] whitespace-nowrap">{{ $t("nodes.router") }}</figcaption>
+            </figure>
+            <figure
+              id="draggable-note"
+              class="draggable-node flex w-14 flex-col items-center gap-2 text-center"
+              draggable="true"
+              @dragstart="handleDragStart"
+              :data-tooltip="$t('notes.palette')"
+              @mouseenter="handleTooltipMouseEnter($event)"
+              @mousemove="handleTooltipMouseMove"
+              @mouseleave="hideTooltip"
+            >
+              <svg class="h-10 w-10" viewBox="0 0 40 40" aria-hidden="true">
+                <path d="M8 7h24v17l-9 9H8z" fill="#fde68a" stroke="#d97706" stroke-width="1.5" stroke-linejoin="round" />
+                <path d="M23 33v-9h9" fill="none" stroke="#d97706" stroke-width="1.5" stroke-linejoin="round" />
+                <path d="M13 14h14M13 19h10" stroke="#92400e" stroke-width="1.5" stroke-linecap="round" />
+              </svg>
+              <figcaption class="text-[11px] whitespace-nowrap">{{ $t("notes.palette") }}</figcaption>
             </figure>
           </div>
         </div>
@@ -352,6 +379,7 @@ export default {
     addEdgeMode: { type: Boolean, default: false },
     pingallRunning: { type: Boolean, default: false },
     iperfRunning: { type: Boolean, default: false },
+    networkBusy: { type: Boolean, default: false },
     theme: { type: String, default: "dark" },
     collapsed: { type: Boolean, default: false },
   },
@@ -412,6 +440,7 @@ export default {
   emits: [
     "toggleAddEdgeMode",
     "runPingall",
+    "toggleNetwork",
     "runIperf",
     "deleteSelected",
     "closeAllActiveModes",
@@ -715,4 +744,19 @@ export default {
   opacity: 0.9;
 }
 
+
+.button-run-network.is-stopped {
+  border-color: #16a34a;
+  color: #4ade80;
+}
+
+.button-run-network.is-running {
+  border-color: #dc2626;
+  color: #f87171;
+}
+
+.button-control-network:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
 </style>

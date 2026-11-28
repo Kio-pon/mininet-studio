@@ -12,6 +12,15 @@ class Node(BaseModel):
     label: str
     x: float
     y: float
+    start_cmds: str = ""
+    stop_cmds: str = ""
+
+
+class Note(BaseModel):
+    id: str
+    text: str
+    x: float
+    y: float
 
 
 class Controller(Node):

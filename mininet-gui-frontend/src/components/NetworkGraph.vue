@@ -4,6 +4,11 @@ import { DataSet } from "vis-data/peer";
 
 import {
   getHosts,
+  getNotes,
+  saveNote,
+  updateNodeCommands,
+  getHistory,
+  requestHistoryStep,
   getSwitches,
   getControllers,
   getNats,
@@ -102,6 +107,9 @@ import logoImage from "@/assets/logo-mininet-gui.png";
             <button type="button" class="menu-action" @click="handleSaveTopology">
               {{ $t("menu.saveTopology") }}
             </button>
+            <button type="button" class="menu-action" @click="showScriptImportHelp">
+              {{ $t("scriptImport.menu") }}
+            </button>
             <div class="menu-separator"></div>
             <button type="button" class="menu-action" @click="handleExportScript">
               {{ $t("menu.exportScript") }}
@@ -118,6 +126,46 @@ import logoImage from "@/assets/logo-mininet-gui.png";
             <div class="menu-separator"></div>
             <button type="button" class="menu-action" @click="handleOpenSettings">
               {{ $t("menu.settings") }}
+            </button>
+          </div>
+        </div>
+        <div class="menu-item-wrapper" @mouseenter="handleMenuHover('edit')">
+          <button
+            type="button"
+            class="menu-item"
+            :class="{ open: editMenuOpen }"
+            @click.stop="toggleEditMenu"
+          >
+            {{ $t("header.edit") }}
+          </button>
+          <div v-if="editMenuOpen" class="menu-dropdown" @click.stop>
+            <button
+              type="button"
+              class="menu-action menu-action--shortcut"
+              @click="handleHistoryStep('undo')"
+              :disabled="!history.undo || networkStarted"
+              :title="networkStarted ? $t('history.stopFirst') : ''"
+            >
+              <span>{{ $t("history.undo") }}</span><kbd>Ctrl+Z</kbd>
+            </button>
+            <button
+              type="button"
+              class="menu-action menu-action--shortcut"
+              @click="handleHistoryStep('redo')"
+              :disabled="!history.redo || networkStarted"
+              :title="networkStarted ? $t('history.stopFirst') : ''"
+            >
+              <span>{{ $t("history.redo") }}</span><kbd>Ctrl+Y</kbd>
+            </button>
+            <div class="menu-separator"></div>
+            <button type="button" class="menu-action" @click="handleAddNoteFromMenu">
+              {{ $t("notes.add") }}
+            </button>
+            <button type="button" class="menu-action menu-action--shortcut" @click="openMenuByKey(null); doSelectAll()">
+              <span>{{ $t("history.selectAll") }}</span><kbd>Ctrl+A</kbd>
+            </button>
+            <button type="button" class="menu-action menu-action--shortcut" @click="openMenuByKey(null); doDeleteSelected()">
+              <span>{{ $t("history.deleteSelected") }}</span><kbd>Del</kbd>
             </button>
           </div>
         </div>
@@ -234,6 +282,9 @@ import logoImage from "@/assets/logo-mininet-gui.png";
             <button type="button" class="menu-action" @click="handleGenerateTopology">
               {{ $t("menu.generateTopology") }}
             </button>
+            <button type="button" class="menu-action" @click="openOnosGui">
+              {{ $t("onos.openGui") }}
+            </button>
             <div class="menu-separator"></div>
             <button type="button" class="menu-action" @click="handleStartSniffer">
               {{ $t("menu.startSniffer") }}
@@ -268,7 +319,7 @@ import logoImage from "@/assets/logo-mininet-gui.png";
       <input
         ref="topologyFileInput"
         type="file"
-        accept=".json"
+        accept=".json,.mn"
         class="menu-file-input"
         @change="handleFileUpload"
       />
@@ -279,6 +330,7 @@ import logoImage from "@/assets/logo-mininet-gui.png";
         <div class="side-container">
         <Side
           @runPingall="showPingallModal"
+          @toggleNetwork="networkStarted ? handleStopNetwork() : handleStartNetwork()"
           @runIperf="showIperfModal"
           @closeAllActiveModes="closeAllActiveModes"
           @toggleShowHosts="toggleShowHosts"
@@ -290,6 +342,7 @@ import logoImage from "@/assets/logo-mininet-gui.png";
           @deleteSelected="doDeleteSelected"
           @keydown.ctrl.a.prevent="doSelectAll"
             :networkStarted="networkStarted"
+            :networkBusy="networkCommandInFlight"
             :networkConnected="mininetConnected"
             :showSpecialSwitches="settings.showSpecialSwitches"
             :showSpecialControllers="settings.showSpecialControllers"
@@ -334,6 +387,14 @@ import logoImage from "@/assets/logo-mininet-gui.png";
         </button>
         <button type="button" class="node-context-item" @click="openNodeStatsFromMenu">
           {{ $t("context.viewNodeStats") }}
+        </button>
+        <button
+          v-if="commandSpec(contextMenu.nodeId)"
+          type="button"
+          class="node-context-item"
+          @click="showCommandsModal(contextMenu.nodeId)"
+        >
+          {{ $t("commands.menu") }}
         </button>
       </div>
 
@@ -692,6 +753,41 @@ import logoImage from "@/assets/logo-mininet-gui.png";
             </div>
           </div>
         </div>
+        <form v-if="modalOption === 'nodeCommands'" class="modal-ui" @submit.prevent="saveCommands">
+          <div class="modal-section">
+            <p class="modal-muted">{{ $t("commands.hint") }}</p>
+            <label class="modal-field node-commands__field">
+              {{ $t("commands.start") }}
+              <textarea
+                v-model="modalData.start_cmds"
+                class="modal-input node-commands__text"
+                rows="6"
+                spellcheck="false"
+                placeholder="ip addr add 10.0.1.1/24 dev h1-eth1&#10;ip route add default via 10.0.0.254"
+              ></textarea>
+            </label>
+            <label class="modal-field node-commands__field">
+              {{ $t("commands.stop") }}
+              <textarea
+                v-model="modalData.stop_cmds"
+                class="modal-input node-commands__text"
+                rows="3"
+                spellcheck="false"
+              ></textarea>
+            </label>
+            <div class="modal-actions">
+              <button type="button" class="modal-button" @click="closeModal">{{ $t("actions.cancel") }}</button>
+              <button type="submit" class="modal-button modal-button--primary">{{ $t("commands.save") }}</button>
+            </div>
+          </div>
+        </form>
+        <div v-if="modalOption === 'scriptImport'" class="modal-ui">
+          <div class="modal-section">
+            <p class="modal-muted">{{ $t("scriptImport.why") }}</p>
+            <pre class="node-commands__code">mininet-studio import ~/path/to/topology.py</pre>
+            <p class="modal-muted">{{ $t("scriptImport.what") }}</p>
+          </div>
+        </div>
         <div v-if="modalOption === 'confirmReset'" class="modal-ui">
           <div class="modal-section">
             <div class="modal-section__header">
@@ -782,6 +878,10 @@ export default {
         nodeId: null,
       },
       fileMenuOpen: false,
+      editMenuOpen: false,
+      history: { undo: 0, redo: 0 },
+      notes: {},
+      graphEventsBound: false,
       helpMenuOpen: false,
       boundHandleGlobalClick: null,
       frontendVersion: frontendPackage?.version || "unknown",
@@ -900,7 +1000,8 @@ export default {
     await this.syncSnifferState();
     this.snifferStateTimer = setInterval(() => this.syncSnifferState(), 5000);
     await this.loadRyuApps();
-    this.setupNetwork();
+    await this.setupNetwork();
+    if (this.nodes.length) this.network.fit();
     this.bindSelectionEvents();
     this.bindTopbarEvents();
     this.loadVersions();
@@ -1046,10 +1147,17 @@ export default {
         this.boundHandleGlobalClick = this.handleGlobalClick.bind(this);
       }
       document.addEventListener("click", this.boundHandleGlobalClick);
+      if (!this.boundHandleGlobalKeydown) {
+        this.boundHandleGlobalKeydown = this.handleGlobalKeydown.bind(this);
+      }
+      window.addEventListener("keydown", this.boundHandleGlobalKeydown);
     },
     unbindTopbarEvents() {
       if (this.boundHandleGlobalClick) {
         document.removeEventListener("click", this.boundHandleGlobalClick);
+      }
+      if (this.boundHandleGlobalKeydown) {
+        window.removeEventListener("keydown", this.boundHandleGlobalKeydown);
       }
     },
     handleGlobalClick(event) {
@@ -1060,6 +1168,7 @@ export default {
       }
       if (this.helpMenuOpen && !topbar.contains(event.target)) {
         this.helpMenuOpen = false;
+      this.editMenuOpen = false;
       }
       if (this.runMenuOpen && !topbar.contains(event.target)) {
         this.runMenuOpen = false;
@@ -1070,6 +1179,9 @@ export default {
       if (this.viewMenuOpen && !topbar.contains(event.target)) {
         this.viewMenuOpen = false;
       }
+      if (this.editMenuOpen && !topbar.contains(event.target)) {
+        this.editMenuOpen = false;
+      }
     },
     isAnyMenuOpen() {
       return (
@@ -1077,12 +1189,14 @@ export default {
         this.helpMenuOpen ||
         this.runMenuOpen ||
         this.toolsMenuOpen ||
-        this.viewMenuOpen
+        this.viewMenuOpen ||
+        this.editMenuOpen
       );
     },
     openMenuByKey(menuKey) {
       this.fileMenuOpen = false;
       this.helpMenuOpen = false;
+      this.editMenuOpen = false;
       this.runMenuOpen = false;
       this.toolsMenuOpen = false;
       this.viewMenuOpen = false;
@@ -1091,6 +1205,7 @@ export default {
       if (menuKey === "run") this.runMenuOpen = true;
       if (menuKey === "tools") this.toolsMenuOpen = true;
       if (menuKey === "view") this.viewMenuOpen = true;
+      if (menuKey === "edit") this.openEditMenu();
     },
     handleMenuHover(menuKey) {
       if (!this.isAnyMenuOpen()) return;
@@ -1099,16 +1214,19 @@ export default {
       if (menuKey === "run" && this.runMenuOpen) return;
       if (menuKey === "tools" && this.toolsMenuOpen) return;
       if (menuKey === "view" && this.viewMenuOpen) return;
+      if (menuKey === "edit" && this.editMenuOpen) return;
       this.openMenuByKey(menuKey);
     },
     toggleFileMenu() {
       this.helpMenuOpen = false;
+      this.editMenuOpen = false;
       this.runMenuOpen = false;
       this.toolsMenuOpen = false;
       this.viewMenuOpen = false;
       this.fileMenuOpen = !this.fileMenuOpen;
     },
     toggleHelpMenu() {
+      this.editMenuOpen = false;
       this.fileMenuOpen = false;
       this.runMenuOpen = false;
       this.toolsMenuOpen = false;
@@ -1118,6 +1236,7 @@ export default {
     toggleToolsMenu() {
       this.fileMenuOpen = false;
       this.helpMenuOpen = false;
+      this.editMenuOpen = false;
       this.runMenuOpen = false;
       this.viewMenuOpen = false;
       this.toolsMenuOpen = !this.toolsMenuOpen;
@@ -1125,6 +1244,7 @@ export default {
     toggleViewMenu() {
       this.fileMenuOpen = false;
       this.helpMenuOpen = false;
+      this.editMenuOpen = false;
       this.runMenuOpen = false;
       this.toolsMenuOpen = false;
       this.viewMenuOpen = !this.viewMenuOpen;
@@ -1134,6 +1254,7 @@ export default {
     },
     closeHelpMenu() {
       this.helpMenuOpen = false;
+      this.editMenuOpen = false;
     },
     closeToolsMenu() {
       this.toolsMenuOpen = false;
@@ -1144,12 +1265,126 @@ export default {
     toggleRunMenu() {
       this.fileMenuOpen = false;
       this.helpMenuOpen = false;
+      this.editMenuOpen = false;
       this.toolsMenuOpen = false;
       this.viewMenuOpen = false;
       this.runMenuOpen = !this.runMenuOpen;
     },
     closeRunMenu() {
       this.runMenuOpen = false;
+    },
+    toggleEditMenu() {
+      const open = !this.editMenuOpen;
+      this.openMenuByKey(null);
+      if (open) this.openEditMenu();
+    },
+    async openEditMenu() {
+      this.editMenuOpen = true;
+      try {
+        this.history = await getHistory();
+      } catch (error) {
+        this.history = { undo: 0, redo: 0 };
+      }
+    },
+    handleGlobalKeydown(event) {
+      if (!(event.ctrlKey || event.metaKey) || event.altKey) return;
+      if (event.target?.closest?.("input, textarea, select, [contenteditable], .xterm")) return;
+      const key = event.key.toLowerCase();
+      if (key === "z" && !event.shiftKey) {
+        event.preventDefault();
+        this.handleHistoryStep("undo");
+      } else if (key === "y" || (key === "z" && event.shiftKey)) {
+        event.preventDefault();
+        this.handleHistoryStep("redo");
+      }
+    },
+    async handleHistoryStep(direction) {
+      this.openMenuByKey(null);
+      try {
+        this.history = await requestHistoryStep(direction);
+      } catch (error) {
+        alert(error.message);
+        return;
+      }
+      this.clearGraphState();
+      await this.setupNetwork();
+      this.network.setData({ nodes: this.nodes, edges: this.edges });
+      this.network.redraw();
+    },
+    noteNode(note) {
+      return {
+        id: note.id,
+        type: "note",
+        text: note.text,
+        label: note.text,
+        x: note.x,
+        y: note.y,
+        shape: "box",
+        margin: 10,
+        widthConstraint: { maximum: 260 },
+        font: { color: "#1c1917", face: "Fira Sans, sans-serif", size: 14, multi: false },
+        color: {
+          background: "#fde68a",
+          border: "#d97706",
+          highlight: { background: "#fef3c7", border: "#b45309" },
+          hover: { background: "#fef3c7", border: "#b45309" },
+        },
+        borderWidth: 1,
+        shapeProperties: { borderRadius: 4 },
+      };
+    },
+    async createNote(position) {
+      const text = (prompt(this.$t("notes.prompt")) || "").trim();
+      if (!text) return;
+      const note = { id: `note-${Date.now().toString(36)}`, text, x: position.x, y: position.y };
+      await saveNote(note);
+      this.notes[note.id] = note;
+      this.nodes.add(this.noteNode(note));
+    },
+    async editNote(noteId) {
+      const note = this.notes[noteId];
+      if (!note) return;
+      const text = (prompt(this.$t("notes.prompt"), note.text) || "").trim();
+      if (!text || text === note.text) return;
+      const pos = this.network.getPositions([noteId])[noteId] || note;
+      const updated = { ...note, text, x: pos.x, y: pos.y };
+      await saveNote(updated);
+      this.notes[noteId] = updated;
+      this.nodes.update(this.noteNode(updated));
+    },
+    handleAddNoteFromMenu() {
+      this.openMenuByKey(null);
+      this.createNote(this.network.getViewPosition());
+    },
+    commandSpec(nodeId) {
+      if (!nodeId) return null;
+      return this.hosts[nodeId] || this.routers[nodeId] || this.nats[nodeId] || this.switches[nodeId] || null;
+    },
+    showCommandsModal(nodeId) {
+      this.hideContextMenu();
+      const spec = this.commandSpec(nodeId);
+      if (!spec) return;
+      this.modalHeader = this.$t("commands.title", { node: nodeId });
+      this.modalOption = "nodeCommands";
+      this.modalData = { nodeId, start_cmds: spec.start_cmds || "", stop_cmds: spec.stop_cmds || "" };
+      this.showModal = true;
+    },
+    async saveCommands() {
+      const { nodeId, start_cmds, stop_cmds } = this.modalData;
+      await updateNodeCommands(nodeId, { start_cmds, stop_cmds });
+      Object.assign(this.commandSpec(nodeId), { start_cmds, stop_cmds });
+      this.closeModal();
+    },
+    showScriptImportHelp() {
+      this.openMenuByKey(null);
+      this.modalHeader = this.$t("scriptImport.title");
+      this.modalOption = "scriptImport";
+      this.modalData = null;
+      this.showModal = true;
+    },
+    openOnosGui() {
+      this.openMenuByKey(null);
+      window.open(`http://${location.hostname}:8181/onos/ui/`, "_blank", "noopener");
     },
     async handleStartNetwork() {
       this.closeRunMenu();
@@ -1681,6 +1916,7 @@ export default {
       this.controllers = await getControllers();
       this.nats = await getNats();
       this.routers = await getRouters();
+      this.notes = await getNotes();
 
       Object.values(this.hosts).map((host) => {
         host.shape = "circularImage";
@@ -1756,6 +1992,7 @@ export default {
         ...Object.values(this.controllers),
         ...Object.values(this.nats),
         ...Object.values(this.routers),
+        ...Object.values(this.notes).map((note) => this.noteNode(note)),
       ];
       this.nodes.clear();
       this.nodes.add(initialNodes);
@@ -1774,14 +2011,10 @@ export default {
             console.log("network", this.network);
             let from = this.nodes.get(data.from);
             let to = this.nodes.get(data.to);
-            if (from.type === "controller" && to.type === "controller") {
+            if (from.type === "note" || to.type === "note") {
+                return;
+            } else if (from.type === "controller" && to.type === "controller") {
                 alert(this.$t("errors.controllerToController"));
-                return;
-            } else if (from.type === "host" && this.hostHasLink(from.id)) {
-                alert(this.$t("errors.hostHasLink"));
-                return;
-            } else if (to.type === "host" && this.hostHasLink(to.id)) {
-                alert(this.$t("errors.hostHasLink"));
                 return;
             } else if (from.type === "controller" || to.type === "controller") {
                 if (from.type === "host" || to.type === "host") {
@@ -1845,8 +2078,15 @@ export default {
           },
         },
       });
+      // setupNetwork runs again after import/undo; binding twice would double every handler.
+      if (this.graphEventsBound) return;
+      this.graphEventsBound = true;
       this.network.on("doubleClick", async (event) => {
         if (event.nodes.length === 1) {
+          if (this.notes[event.nodes[0]]) {
+            this.editNote(event.nodes[0]);
+            return;
+          }
           this.showStatsModal(event.nodes[0]);
           return;
         }
@@ -1860,7 +2100,7 @@ export default {
         }
         const pointer = event?.pointer?.DOM;
         const nodeId = pointer ? this.network.getNodeAt(pointer) : event?.nodes?.[0];
-        if (!nodeId) {
+        if (!nodeId || this.notes[nodeId]) {
           this.hideContextMenu();
           return;
         }
@@ -2095,7 +2335,7 @@ export default {
     },
     async llmRunCommand({ node_id, command } = {}) {
       if (!node_id || !command) throw new Error("node_id and command are required.");
-      const wsUrl = `${import.meta.env.VITE_BACKEND_WS_URL}/api/mininet/terminal/${node_id}`;
+      const wsUrl = `${(import.meta.env.VITE_BACKEND_WS_URL || `ws${location.protocol === "https:" ? "s" : ""}://${location.host}`)}/api/mininet/terminal/${node_id}`;
       return await new Promise((resolve, reject) => {
         const ws = new WebSocket(wsUrl);
         const timeout = setTimeout(() => {
@@ -2439,6 +2679,8 @@ export default {
           null,
           "nox"
         );
+      } else if (data === "draggable-note") {
+        this.createNote(this.network.DOMtoCanvas(domPoint));
       } else if (data === "draggable-nat") {
         this.createNat(
           this.network.DOMtoCanvas(domPoint),
@@ -2765,6 +3007,7 @@ export default {
       }
     },
     clearGraphState() {
+      this.notes = {};
       this.hosts = {};
       this.switches = {};
       this.controllers = {};
@@ -2899,7 +3142,7 @@ export default {
         doc.setFont("helvetica", "normal");
         doc.setFontSize(10);
         doc.text(this.$t("addressing.createdIn", { date: createdAt }), 40, 60);
-        doc.text(this.$t("addressing.repository", { repo: "https://github.com/latarc/mininet-gui" }), 40, 74);
+        doc.text(this.$t("addressing.repository", { repo: "Mininet Studio" }), 40, 74);
 
         const body = [];
         nodes.forEach((node) => {
@@ -3001,7 +3244,7 @@ export default {
       const data = await requestImportNetwork(file);
       await this.setupNetwork();
       this.network.setData({nodes: this.nodes, edges: this.edges});
-      this.network.redraw();
+      this.network.fit();
     },
     buildTopologyExportPayload() {
       try {
@@ -3030,6 +3273,12 @@ export default {
         };
         const nodesExport = nodes.map((node) => {
             const base = baseNodeFields(node);
+            if (node.type === "note") {
+              return { ...base, text: node.text };
+            }
+            const spec = this.commandSpec(node.id);
+            if (spec?.start_cmds) base.start_cmds = spec.start_cmds;
+            if (spec?.stop_cmds) base.stop_cmds = spec.stop_cmds;
             if (node.type === "host") {
               return {
                 ...base,
@@ -3377,6 +3626,51 @@ export default {
 
 .menu-action:hover {
   background: var(--theme-menu-hover);
+}
+
+.menu-action:disabled {
+  opacity: 0.45;
+  cursor: default;
+  background: transparent;
+}
+
+.menu-action--shortcut {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 24px;
+}
+
+.menu-action--shortcut kbd {
+  font-family: inherit;
+  font-size: 0.75rem;
+  opacity: 0.55;
+}
+
+.node-commands__field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 12px;
+}
+
+.node-commands__text {
+  font-family: "Fira Code", ui-monospace, monospace;
+  font-size: 0.85rem;
+  line-height: 1.5;
+  resize: vertical;
+}
+
+.node-commands__code {
+  margin: 12px 0;
+  padding: 10px 12px;
+  border-radius: 6px;
+  border: 1px solid var(--theme-dropdown-border);
+  background: var(--theme-dropdown-bg);
+  font-family: "Fira Code", ui-monospace, monospace;
+  font-size: 0.85rem;
+  user-select: all;
+  white-space: pre-wrap;
 }
 
 .menu-checkbox {
